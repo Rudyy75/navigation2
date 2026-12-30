@@ -1,4 +1,5 @@
 // Copyright (c) 2026, Aniruddh Yelluri
+// Copyright (c) 2026, Lautaro Petrigh
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,6 +23,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -157,6 +159,7 @@ TEST_F(GeofenceLayerTest, KeepsLatestValidRequest)
     makeFenceRequest("map", {}),
     makeFenceRequest("map", {{0, 0}, {1, 1}}),
     makeFenceRequest("map", {{0, 1}, {0, 2}, {0, 3}}),
+    makeFenceRequest("map", {{0.5f, 1}, {0.5f, 2}, {0.5f, 3}}),
     makeFenceRequest("map", {{0, 0}, {nan, 1}, {1, 0}}),
     makeFenceRequest("map", {{0, 0}, {20000, 0}, {0, 20000}}),
     makeFenceRequest("missing", {{0, 0}, {1, 0}, {0, 1}})})
@@ -240,6 +243,37 @@ TEST_F(GeofenceLayerTest, RespectsSizeLock)
   auto response = std::make_shared<nav2_msgs::srv::SetFence::Response>();
   geofence_->setFenceCallback(makeFenceRequest("map", {{0, 0}, {20, 0}, {0, 20}}), response);
   EXPECT_FALSE(response->success);
+}
+
+TEST_F(GeofenceLayerTest, RejectsUnusableFenceAtEveryEntryPoint)
+{
+  const std::string name = "geofence.fence_polygon";
+  auto expectRejected = [&](const std::string & polygon, float size, const std::string & cause) {
+      SCOPED_TRACE(cause);
+      auto response = std::make_shared<nav2_msgs::srv::SetFence::Response>();
+      geofence_->setFenceCallback(
+        makeFenceRequest("map", {{0, 0}, {size, 0}, {0, size}}), response);
+      EXPECT_FALSE(response->success);
+      EXPECT_NE(response->message.find(cause), std::string::npos) << response->message;
+
+      const auto result = node_->set_parameter(rclcpp::Parameter(name, polygon));
+      EXPECT_FALSE(result.successful);
+      EXPECT_NE(result.reason.find(cause), std::string::npos) << result.reason;
+
+      geofence_->deactivate();
+      const auto previous = node_->get_parameter(name);
+      ASSERT_TRUE(node_->set_parameter(rclcpp::Parameter(name, polygon)).successful);
+      ASSERT_NO_THROW(geofence_->activate());
+      updateMap();
+      EXPECT_EQ(costmap()->getSizeInCellsX(), 10u);
+
+      geofence_->deactivate();
+      ASSERT_TRUE(node_->set_parameter(previous).successful);
+      geofence_->activate();
+    };
+  expectRejected("[[0,0],[5000,0],[0,5000]]", 5000, "exceeds max_cells");
+  layers_.resizeMap(10, 10, 1.0, 0.0, 0.0, true);
+  expectRejected("[[0,0],[6,0],[0,6]]", 6, "locked by another layer");
 }
 
 TEST_F(GeofenceLayerTest, ValidatesDynamicPolygonBeforeApplying)
@@ -353,11 +387,6 @@ TEST_F(GeofenceLayerTest, AppliesServiceRequestOnNextUpdate)
   executor.add_node(client_node);
   ASSERT_TRUE(client->wait_for_service(5s));
   auto request = makeFenceRequest("map", {{1, 1}, {7, 1}, {1, 7}});
-  geofence_->deactivate();
-  auto inactive = client->async_send_request(request);
-  ASSERT_EQ(executor.spin_until_future_complete(inactive, 5s), rclcpp::FutureReturnCode::SUCCESS);
-  EXPECT_FALSE(inactive.get()->success);
-  geofence_->activate();
   auto future = client->async_send_request(request);
   ASSERT_EQ(executor.spin_until_future_complete(future, 5s), rclcpp::FutureReturnCode::SUCCESS);
   ASSERT_TRUE(future.get()->success);
@@ -366,15 +395,33 @@ TEST_F(GeofenceLayerTest, AppliesServiceRequestOnNextUpdate)
   EXPECT_EQ(costmap()->getSizeInCellsX(), 6u);
 }
 
+TEST_F(GeofenceLayerTest, OffersServiceOnlyWhileActive)
+{
+  using namespace std::chrono_literals;
+  auto client_node = std::make_shared<rclcpp::Node>("geofence_client");
+  auto client = client_node->create_client<nav2_msgs::srv::SetFence>("geofence/set_fence");
+  auto waitForAvailability = [&client](bool available) {
+      const auto deadline = std::chrono::steady_clock::now() + 5s;
+      while (client->service_is_ready() != available &&
+        std::chrono::steady_clock::now() < deadline)
+      {
+        std::this_thread::sleep_for(10ms);
+      }
+      return client->service_is_ready() == available;
+    };
+  EXPECT_TRUE(waitForAvailability(true));
+  geofence_->deactivate();
+  EXPECT_TRUE(waitForAvailability(false));
+  geofence_->activate();
+  EXPECT_TRUE(waitForAvailability(true));
+}
+
 TEST_F(GeofenceLayerTest, DeactivationPreservesAcceptedFence)
 {
   setFence({{1, 1}, {7, 1}, {1, 7}});
   geofence_->deactivate();
   ASSERT_TRUE(node_->set_parameter(rclcpp::Parameter("geofence.enabled", false)).successful);
   EXPECT_TRUE(geofence_->isCurrent());
-  auto response = std::make_shared<nav2_msgs::srv::SetFence::Response>();
-  geofence_->setFenceCallback(makeFenceRequest("map", {{0, 0}, {5, 0}, {0, 5}}), response);
-  EXPECT_FALSE(response->success);
   geofence_->activate();
   EXPECT_FALSE(geofence_->isEnabled());
   ASSERT_TRUE(node_->set_parameter(rclcpp::Parameter("geofence.enabled", true)).successful);
